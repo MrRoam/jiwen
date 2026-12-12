@@ -67,7 +67,8 @@ export function registerHelpRoute(app,{db,lesson,reserveRequest,answerRouter,cha
       db.prepare("UPDATE messages SET content=?,status='complete' WHERE id=?").run(answer,aid);
       emit({type:'done'});
     }catch(error){
-      if(aid)db.prepare('UPDATE messages SET content=?,status=? WHERE id=?').run(answer,task?.stopped?'stopped':'failed',aid);
+      if(!task)permit?.cancelBeforeDispatch?.();
+      if(task&&aid)db.prepare('UPDATE messages SET content=?,status=? WHERE id=?').run(answer,task?.stopped?'stopped':'failed',aid);
       if(!res.destroyed){
         const message=controller.signal.aborted?'HELP 回答中断或超时，已保留收到的内容。':error.message;
         if(!res.headersSent)res.status(503).json({error:message});

@@ -129,6 +129,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .workspace-empty::before { flex: none; height: max(0px, calc(42cqh - 174px)); }
 }
 .composer-area { padding: 12px var(--panel-inset) 20px; }
+.composer-shortcuts { display: flex; align-items: center; margin-bottom: 6px; }
+.explain-shortcut { min-height: 32px; gap: 6px; padding: 5px 8px; border: 0; border-radius: 7px; background: transparent; color: var(--secondary); font-size: .75rem; line-height: 1.5; }
+.explain-shortcut:hover:not(:disabled) { background: var(--soft); color: var(--green); }
+.explain-shortcut:disabled { opacity: 1; color: var(--secondary); cursor: default; }
 .composer { padding: 14px; border: 1px solid #d6e0d9; border-radius: 16px; box-shadow: 0 2px 6px #1d342506; }
 .composer:focus-within { border-color: #89ab98; box-shadow: 0 0 0 3px #315e4b0d; }
 .composer textarea { height: 48px; font-size: .9375rem; line-height: 1.65; color: var(--ink); }
@@ -249,6 +253,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .play-button, .speed { min-width: 44px; min-height: 44px; }
   .save-status { padding: 4px 12px; font-size: .6875rem; }
   .composer-area { padding: 8px 12px max(12px,env(safe-area-inset-bottom)); }
+  .explain-shortcut { min-height: 44px; }
   .composer { padding: 8px 10px; border-radius: 14px; }
   .composer textarea { height: 40px; padding: 8px 0; font-size: 1rem; line-height: 1.5; }
   .send { width: 44px; height: 44px; border-radius: 11px; }
@@ -288,6 +293,23 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .expiry-notice{font-size:12px;color:#965a12;white-space:normal;}
 .ai-disclosure{font-size:11px;font-weight:400;color:var(--muted,#6c737b);margin-left:8px;}
-
 .transcript-export{flex-shrink:0;color:var(--secondary)}
 .transcript-export:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.save-status :is(.capture-dot,.saving-dot,.saved-dot){
+  width:7px;height:7px;flex:none;border-radius:50%;background:#238264;
+}
+.save-status .capture-dot{background:#d64b42;box-shadow:0 0 0 3px #d64b421a}
+.save-status .saving-dot{background:#b87715}
+.record-time,.audio-progress span{font-variant-numeric:tabular-nums}
+.save-status button:focus-visible,.record-controls button:focus-visible{outline:2px solid #14715a;outline-offset:3px}
+
+.transcript-panel .save-status{gap:8px;font-size:.75rem}
+.transcript-panel .save-status>span[role=status]{white-space:normal;line-height:1.45}
+@media(max-width:700px){
+  .transcript-panel .api-setup-prompt{padding:2px 12px;flex-flow:row nowrap;align-items:center;gap:8px}
+  .transcript-panel .api-setup-prompt>span{font-size:.6875rem;line-height:1.35}
+  .transcript-panel .api-setup-prompt button{flex:none;min-height:40px}
+  .transcript-panel .workspace-empty .workspace-empty-symbol{display:none}
+  .transcript-panel .workspace-empty-content{gap:4px}
+}

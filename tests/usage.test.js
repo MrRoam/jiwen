@@ -30,6 +30,8 @@ test('重置时间使用服务器日期和北京时间；跨日、跨年和英�
 });
 
 test('一次性体验以分钟显示，少于一分钟仍有余额，失败不显示满额',()=>{
+  assert.equal(audioRemainingText({trialCapacityReached:true,remainingSeconds:3600,limitSeconds:3600},'zh-CN'),'试用人数太多了');
+  assert.equal(audioRemainingText({trialCapacityReached:true,remainingSeconds:3600,limitSeconds:3600},'en'),'Too many people are using the trial');
   assert.equal(audioRemainingText({remainingSeconds:3600,limitSeconds:3600},'zh-CN'),'剩余 60 分钟 / 共 60 分钟');
   assert.equal(audioRemainingText({remainingSeconds:.2,limitSeconds:3600},'zh-CN'),'剩余不足 1 分钟');
   assert.equal(audioRemainingText({remainingSeconds:0,limitSeconds:3600},'en'),'Transcription trial used up');

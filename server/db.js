@@ -16,13 +16,15 @@ export function openDatabase(directory) {
     CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,title TEXT NOT NULL,anchor_ms INTEGER NOT NULL,snapshot TEXT NOT NULL,created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,role TEXT NOT NULL,content TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS asr_usage(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),seconds REAL NOT NULL,created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS recordings_lesson_offset ON recordings(lesson_id,offset_ms);
+    CREATE INDEX IF NOT EXISTS conversations_lesson_date ON conversations(lesson_id,created_at DESC);
     CREATE INDEX IF NOT EXISTS segments_lesson ON segments(lesson_id,start_ms);
     CREATE INDEX IF NOT EXISTS lessons_user ON lessons(user_id);
     CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation_id,created_at);
   `);
   if(!db.prepare('PRAGMA table_info(recordings)').all().some(column=>column.name==='expected_chunks'))db.exec('ALTER TABLE recordings ADD COLUMN expected_chunks INTEGER NOT NULL DEFAULT 0');
   const recordingColumns=new Set(db.prepare('PRAGMA table_info(recordings)').all().map(column=>column.name));
-  for(const [name,type] of Object.entries({transcription_status:"TEXT NOT NULL DEFAULT 'idle'",transcription_error:"TEXT NOT NULL DEFAULT ''",transcription_retry_at:"TEXT NOT NULL DEFAULT ''",transcription_processed_ms:'INTEGER NOT NULL DEFAULT 0',transcription_charged_ms:'INTEGER NOT NULL DEFAULT 0',transcription_needed:'INTEGER NOT NULL DEFAULT 0',transcription_covered_ms:'INTEGER NOT NULL DEFAULT 0'})){
+  for(const [name,type] of Object.entries({save_error:"TEXT NOT NULL DEFAULT ''",save_retry_at:'INTEGER NOT NULL DEFAULT 0',transcription_status:"TEXT NOT NULL DEFAULT 'idle'",transcription_error:"TEXT NOT NULL DEFAULT ''",transcription_retry_at:"TEXT NOT NULL DEFAULT ''",transcription_processed_ms:'INTEGER NOT NULL DEFAULT 0',transcription_charged_ms:'INTEGER NOT NULL DEFAULT 0',transcription_needed:'INTEGER NOT NULL DEFAULT 0',transcription_covered_ms:'INTEGER NOT NULL DEFAULT 0'})){
     if(!recordingColumns.has(name))db.exec(`ALTER TABLE recordings ADD COLUMN ${name} ${type}`);
   }
   db.exec("UPDATE recordings SET transcription_status='queued',transcription_error='' WHERE transcription_status='running'");

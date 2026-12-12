@@ -89,3 +89,20 @@ test('中断后恢复重新计算有限采集时长，停止阈值使用累计�
   assert.equal(restored.maxSeconds,50);assert.ok(Number.isFinite(restored.maxSeconds));
   assert.equal(budget.onChunk('a','u',1000,105000).stopSoon,false);assert.equal(budget.onChunk('a','u',1000,150000).stopSoon,true);
 });
+
+test('连续写入与完整扫描的空间判断一致，磁盘突降仍会阻止写入',t=>{
+  let free=128*1024**2;
+  const {directory,db,budget,record}=setup(t,{statfs:()=>({bavail:free,bsize:1})});
+  record('a');budget.begin('a','u',30);
+  for(let i=0;i<4;i++){
+    budget.onChunk('a','u',1024,i*5000);
+    writeFileSync(path.join(directory,'a',i+'.chunk'),Buffer.alloc(1024));
+    db.prepare('INSERT INTO chunks VALUES(?,?,?,?)').run('a',i,1024,'hash');
+    budget.committedChunk('a',1024);
+    budget.preflightText('u',512);
+  }
+  assert.equal(budget.usage('u').audioBytes,4096);
+  free=1;
+  assert.throws(()=>budget.onChunk('a','u',1024,20000),/空间不足/);
+  assert.throws(()=>budget.preflightText('u',512),/空间不足/);
+});

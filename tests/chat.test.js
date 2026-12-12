@@ -1,3 +1,4 @@
+import {DatabaseSync} from 'node:sqlite';
 import {createAccountFetch} from './legal-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,11 +21,28 @@ test('修改问题保留原对话和前文，停止保存部分回答且可继�
     const auth=await request('/auth/register',{email:'chat@example.test',password:'password123'});cookie=auth.headers.get('set-cookie').split(';')[0];
     const lesson=await(await request('/lessons',{title:'测试课堂'})).json();const c=await(await request(`/lessons/${lesson.id}/conversations`,{title:'首问',anchorMs:0})).json();
     for(const content of ['首问','旧追问'])await(await request(`/conversations/${c.id}/messages`,{content})).text();
+    const db=new DatabaseSync(path.join(dir,'classroom.sqlite'));
+    try{
+      db.prepare('INSERT INTO segments VALUES(?,?,NULL,0,1000,?,1)').run('late',lesson.id,'晚到转写');
+      const retry=await(await request(`/lessons/${lesson.id}/conversations`,{title:'重试',anchorMs:0})).json();
+      const usage=async()=> (await(await request('/usage')).json()).llm.requests;
+      const count=await usage();
+      db.exec("CREATE TRIGGER fault BEFORE INSERT ON messages WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'test'); END");
+      assert.equal((await request(`/conversations/${retry.id}/messages`,{content:'测试'})).status,500);
+      db.exec("DROP TRIGGER fault");
+      assert.equal(await usage(),count);
+      assert.deepEqual((await(await request(`/conversations/${retry.id}`)).json()).messages,[]);
+      const result=await request(`/conversations/${retry.id}/messages`,{content:'重试'});
+      assert.equal(result.status,200);await result.text();
+      assert.ok(JSON.stringify(calls.at(-1)).includes('晚到转写'));
+    }finally{db.close();}
     const original=await(await request(`/conversations/${c.id}`)).json();
+    assert.deepEqual(original.snapshot.segments,[]);
     assert.equal((await request(`/conversations/${c.id}/fork`,{messageId:original.messages[1].id,title:'非法'})).status,400);
     const branch=await(await request(`/conversations/${c.id}/fork`,{messageId:original.messages[2].id,title:'新追问'})).json();
     const fork=await(await request(`/conversations/${branch.id}`)).json();assert.equal(fork.messages.length,2);assert.equal(fork.snapshot.anchorMs,original.snapshot.anchorMs);assert.deepEqual(fork.snapshot.segments,original.snapshot.segments);
     await(await request(`/conversations/${branch.id}/messages`,{content:'新追问',locale:'en'})).text();assert.ok(!JSON.stringify(calls.at(-1)).includes('旧追问'));assert.ok(JSON.stringify(calls.at(-1)).includes('首问'));
+    assert.ok(!JSON.stringify(calls.at(-1)).includes('晚到转写'));
     assert.match(calls.at(-1).messages[0].content,/Answer in English\./);assert.doesNotMatch(calls.at(-1).messages[0].content,/使用中文回答/);
     assert.deepEqual((await(await request(`/conversations/${c.id}`)).json()).messages,original.messages);
     const stream=await request(`/conversations/${branch.id}/messages`,{content:'慢回答'});const reader=stream.body.getReader();let text='';while(!text.includes('delta'))text+=new TextDecoder().decode((await reader.read()).value);

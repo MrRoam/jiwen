@@ -1,6 +1,20 @@
 import { api } from './api.js';
+import {rememberStopped,forgetStopped} from './recording-jobs.js';
 
-export function transcriptionPollDelay(recordings,at=Date.now()){
+async function recordingRequest(action,timeout=30000){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
+  try{return await action(controller.signal);}catch(error){
+    if(controller.signal.aborted){const timeoutError=new Error('录音同步请求超时，音频已保留，将自动重试。',{cause:error});timeoutError.code='upload_timeout';throw timeoutError;}
+    throw error;
+  }finally{clearTimeout(timer);}
+}
+const recordingAPI=(url,options={})=>recordingRequest(signal=>api(url,{...options,signal}),url.endsWith('/finish')?240000:30000);
+export const pendingRecordings=()=>recordingAPI('/recordings/pending');
+export const interruptRecording=recording=>recordingAPI(`/recordings/${recording.recordingId}/interrupt`,{method:'POST',body:{chunks:recording.chunks,...(Number.isFinite(recording.durationMs)?{durationMs:recording.durationMs}:{}),...(recording.needsTranscription?{needsTranscription:true}:{})}});
+
+export function transcriptionPollDelay(recordings,at=Date.now(),enabled=true){
+  if(recordings.some(row=>row.status==='processing'||(row.status==='interrupted'&&row.expected_chunks>0&&(row.received==null||row.received>=row.expected_chunks))))return 2000;
+  if(!enabled)return null;
   if(recordings.some(row=>['needed','pending','queued','running'].includes(row.transcription_status)))return 2000;
   const retries=recordings.filter(row=>row.transcription_status==='blocked').map(row=>Date.parse(row.transcription_retry_at)).filter(Number.isFinite);
   if(!retries.length)return null;
@@ -54,12 +68,13 @@ export async function flushPending(userId,onState=()=>{},recordingId,onLimit){
     if(cacheWarning)onState(unavailableCacheMessage);
     for(const c of chunks){if((recordingId&&c.recordingId!==recordingId)||failed.has(c.recordingId))continue;
       try{
-        let response;try{response=await fetch(`/api/recordings/${c.recordingId}/chunks/${c.seq}`,{method:'PUT',headers:{'Content-Type':'application/octet-stream','X-Duration-Ms':String(c.duration),...(c.needsTranscription?{'X-Needs-Transcription':'true'}:{})},body:c.blob});}catch{throw new Error('录音上传中断；未同步音频已保留，请恢复连接后重试。');}
-        if(response.status!==404){
-          const data=await response.json();
+        await recordingRequest(async signal=>{
+          let response;try{response=await fetch(`/api/recordings/${c.recordingId}/chunks/${c.seq}`,{method:'PUT',headers:{'Content-Type':'application/octet-stream','X-Duration-Ms':String(c.duration),...(c.needsTranscription?{'X-Needs-Transcription':'true'}:{})},body:c.blob,signal});}catch{throw new Error('录音上传中断；未同步音频已保留，将在连接恢复后自动重试。');}
+          if(response.status===404)throw new Error('服务器找不到这段录音，本机音频已保留；请确认当前站点和账号，或导出待同步分段。');
+          let data;try{data=await response.json();}catch{throw new Error('录音上传未收到有效确认，音频已保留，将自动重试。');}
           if(!response.ok){const error=new Error(data.error||'录音上传失败');error.code=data.code;if(error.code==='storage_limit')notifyLimit(c,error);throw error;}
           if(data.stopSoon)notifyLimit(c);
-        }
+        });
         try{await remove(c.key);}catch(error){
           // 服务器已接收内存分段时可释放此 Blob，但磁盘缓存是否清除仍须明确告知。
           if(!chunks.storageReadError||localPending.get(c.key)!==c)throw error;cacheWarning ||=error;
@@ -86,7 +101,7 @@ export async function clearPending(userId,recordingIds){
     try{const all=await pendingEntries(userId);if(all.storageReadError)throw all.storageReadError;const chunks=all.filter(matches);if(chunks.length)await writeChunks(store=>{for(const chunk of chunks)store.delete(chunk.key);});return chunks.length;}
     catch(cause){const error=new Error('当前页面的待同步音频已清除，但浏览器磁盘缓存暂时无法清理；请在浏览器设置中清除此站点的数据。',{cause});error.code='local_cache_cleanup';throw error;}
     finally{for(const chunk of memory)if(localPending.get(chunk.key)===chunk)localPending.delete(chunk.key);}
-  });job.recordingId=null;uploading.set(userId,job);try{return await job;}finally{if(uploading.get(userId)===job)uploading.delete(userId);}
+  });job.recordingId=null;uploading.set(userId,job);try{const count=await job;await forgetStopped(userId,recordingIds);return count;}finally{if(uploading.get(userId)===job)uploading.delete(userId);}
 }
 
 // 备份为保序分段，不把缺少已上传开头的内容伪装成完整可播放录音。
@@ -115,33 +130,36 @@ export async function importPending(userId,backup){
   await retryLocalPending(userId);return restored.size;
 }
 
-export async function recoverPending(userId,recordings=[],onState=()=>{}){
+export async function recoverPending(userId,recordings=[],onState=()=>{},{skipActive=false,excludeRecordingId}={}){
   const chunks=await pendingEntries(userId),targets=new Map(),transcriptionGaps=new Set(chunks.filter(chunk=>chunk.needsTranscription).map(chunk=>chunk.recordingId));
   let localCacheWarning=!!chunks.storageReadError;
   const report=text=>{if(text.includes(unavailableCacheMessage))localCacheWarning=true;onState(text);};
-  for(const r of recordings)if(r.status!=='ready')targets.set(r.id,0);
-  for(const c of chunks)targets.set(c.recordingId,Math.max(targets.get(c.recordingId)||0,c.seq+1));
-  let firstError;
+  for(const r of recordings)if(r.id!==excludeRecordingId&&r.status!=='ready'&&(!skipActive||(!r.active&&r.status!=='processing')))targets.set(r.id,0);
+  for(const c of chunks)if(c.recordingId!==excludeRecordingId)targets.set(c.recordingId,Math.max(targets.get(c.recordingId)||0,c.seq+1));
+  let firstError,recovered=0,submitted=0;
   for(const [recordingId,expected] of targets){
     try{
       let left;do{left=await flushPending(userId,report,recordingId);}while(left);
-      const state=await api(`/recordings/${recordingId}`);
+      const state=await recordingAPI(`/recordings/${recordingId}`);
+      if(skipActive&&(state.active||state.status==='processing'))continue;
       if(state.active)throw new Error('这段录音仍在其他页面进行，请先停止录音再恢复保存。');
       const expectedChunks=Math.max(expected,state.chunks,state.expected_chunks||0);
       if(state.status==='ready'&&state.chunks>=expectedChunks)continue;
       if(!state.chunks&&expectedChunks)throw new Error('仍有录音分段未上传，请在原录音页面恢复保存或导入待同步分段备份。');
-      if(!state.chunks){await api(`/recordings/${recordingId}/cancel`,{method:'POST'});continue;}
-      onState('正在处理回放音频');
-      await api(`/recordings/${recordingId}/finish`,{method:'POST',body:{chunks:expectedChunks,...(transcriptionGaps.has(recordingId)?{needsTranscription:true}:{})}});
+      if(!state.chunks){await recordingAPI(`/recordings/${recordingId}/cancel`,{method:'POST'});recovered++;continue;}
+      if(state.chunks<expectedChunks)throw new Error('本浏览器缺少待上传的录音分段，请回到原设备和浏览器，或导入待同步分段备份。');
+      onState('正在生成回放');
+      const result=await recordingAPI(`/recordings/${recordingId}/finish`,{method:'POST',body:{chunks:expectedChunks,background:true,...(transcriptionGaps.has(recordingId)?{needsTranscription:true}:{})}});
+      if(result.status==='processing')submitted++;else recovered++;
     }catch(error){firstError ||=error;}
   }
   if(firstError)throw firstError;
   if(localCacheWarning)onState(unavailableCacheMessage);
-  return {localCacheWarning};
+  return {localCacheWarning,recovered,submitted};
 }
 
 export class ClassroomRecorder {
-  constructor({lessonId,userId,onSegment,onState,onTime,onStopped,deviceId='',lessonTitle,onLessonCreated,importanceEnabled=false}){Object.assign(this,{lessonId,userId,onSegment,onState,onTime,onStopped,deviceId,lessonTitle,onLessonCreated,importanceEnabled});this.running=false;this.stopping=false;this.seq=0;this.queue=Promise.resolve();this.sentSamples=0;this.asrReady=false;this.asrPending=[];this.asrRetries=0;this.needsTranscription=false;this.onUploadLimit=event=>this.handleUploadLimit(event);}
+  constructor({lessonId,userId,onSegment,onState,onTime,onStopped,deviceId='',lessonTitle,onLessonCreated,importanceEnabled=false,backgroundSave=false}){Object.assign(this,{lessonId,userId,onSegment,onState,onTime,onStopped,deviceId,lessonTitle,onLessonCreated,importanceEnabled,backgroundSave});this.running=false;this.stopping=false;this.seq=0;this.queue=Promise.resolve();this.sentSamples=0;this.asrReady=false;this.asrPending=[];this.asrRetries=0;this.needsTranscription=false;this.onUploadLimit=event=>this.handleUploadLimit(event);}
   async start(){
     if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)throw new Error('此浏览器不支持录音，请使用新版浏览器并通过 HTTPS 或 localhost 打开。');
     try{
@@ -165,7 +183,7 @@ export class ClassroomRecorder {
       this.onPageHide=()=>navigator.sendBeacon(`/api/recordings/${this.rec.id}/interrupt`,new Blob([JSON.stringify({chunks:this.seq,needsTranscription:true})],{type:'application/json'}));window.addEventListener('pagehide',this.onPageHide);
       this.timer=setInterval(()=>{const elapsed=Math.round(performance.now()-this.startedAt);this.onTime(this.rec.offsetMs+elapsed);if(performance.now()-this.lastPCM>3000)this.onState({capture:'未收到音频数据，请检查设备或重新录音',inputLevel:0});if(elapsed>=this.rec.maxSeconds*1000)this.stop().catch(error=>this.onState({upload:error.message}));},250);
       this.uploadTimer=setInterval(()=>flushPending(this.userId,text=>this.onState({upload:text}),undefined,this.onUploadLimit).catch(error=>this.onState({upload:error.message,error:true})),10000);
-      if(this.rec.asrReady)this.connectASR();else{this.markTranscriptionGap();this.onState({asr:'仅录音 · 转写服务未配置'});}
+      if(this.rec.asrReady)this.connectASR();else{this.markTranscriptionGap();this.onState({asr:this.rec.asrUnavailableReason||'仅录音 · 转写服务未配置',trialCapacityReached:this.rec.trialCapacityReached===true});}
       this.onState({upload:'正在录音，每 5 秒保存一次'});
       try{this.wake=await navigator.wakeLock?.request('screen');}catch{}
       const ended=()=>{if(this.running&&!this.stopping){this.onState({capture:'音源已断开，正在保存已录内容'});this.stop().catch(error=>this.onState({upload:error.message}));}};track.onended=ended;
@@ -177,7 +195,7 @@ export class ClassroomRecorder {
     if(this.ws&&[WebSocket.OPEN,WebSocket.CONNECTING].includes(this.ws.readyState))return;
     clearTimeout(this.asrRetryTimer);this.asrError=null;this.onState({asr:'正在连接实时转写'});const base=this.startedAt===undefined?this.sentSamples/16:Math.max(0,performance.now()-this.startedAt);
     const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/api/asr?recordingId=${this.rec.id}&offsetMs=${base}`);this.ws=ws;
-    ws.onmessage=e=>{if(this.ws!==ws)return;const event=JSON.parse(e.data);if(event.type==='ready'){ws.send(JSON.stringify({type:'offset',offsetMs:this.asrPending[0]?.offsetMs??base}));this.asrReady=true;this.asrRetries=0;for(const chunk of this.asrPending){if(Number.isFinite(chunk.offsetMs))ws.send(JSON.stringify({type:'packet',offsetMs:chunk.offsetMs}));ws.send(chunk);}this.asrPending=[];this.onState({asr:this.asrDropped?'实时转写已恢复，缺失文字会在录音保存后补转写':'实时转写已连接'});this.asrDropped=false;}if(event.type==='segment')this.onSegment(event.segment);if(event.type==='error'){this.asrError=event.error;this.markTranscriptionGap();if(event.code==='quota_exhausted'){this.asrQuotaExhausted=true;this.asrReady=false;this.asrPending=[];if(this.rec)this.rec.asrReady=false;clearTimeout(this.asrRetryTimer);}this.onState({asr:event.error});}};
+    ws.onmessage=e=>{if(this.ws!==ws)return;const event=JSON.parse(e.data);if(event.type==='ready'){ws.send(JSON.stringify({type:'offset',offsetMs:this.asrPending[0]?.offsetMs??base}));this.asrReady=true;this.asrRetries=0;for(const chunk of this.asrPending){if(Number.isFinite(chunk.offsetMs))ws.send(JSON.stringify({type:'packet',offsetMs:chunk.offsetMs}));ws.send(chunk);}this.asrPending=[];this.onState({asr:this.asrDropped?'实时转写已恢复，缺失文字会在录音保存后补转写':'实时转写已连接'});this.asrDropped=false;}if(event.type==='segment')this.onSegment(event.segment);if(event.type==='error'){this.asrError=event.error;this.markTranscriptionGap();if(event.code==='quota_exhausted'){this.asrQuotaExhausted=true;this.asrReady=false;this.asrPending=[];if(this.rec)this.rec.asrReady=false;clearTimeout(this.asrRetryTimer);}this.onState({asr:event.error,trialCapacityReached:event.trialCapacityReached===true});}};
     ws.onclose=()=>{if(this.ws!==ws)return;this.asrReady=false;this.ws=null;if(this.running&&!this.stopping){this.markTranscriptionGap();if(!this.asrQuotaExhausted){const delay=Math.min(30000,1000*2**Math.min(this.asrRetries++,5));this.onState({asr:`${this.asrError||'转写已断开'}；${Math.round(delay/1000)} 秒后自动重连，录音继续保存`});this.asrRetryTimer=setTimeout(()=>this.connectASR(),delay);}}};
     ws.onerror=()=>{if(this.ws===ws)this.onState({asr:'转写连接失败，等待自动重连'});};
   }
@@ -199,6 +217,7 @@ export class ClassroomRecorder {
   saveChunk(blob){
     if(!blob.size)return;
     const seq=this.seq,chunk={key:`${this.rec.id}:${seq}`,recordingId:this.rec.id,userId:this.userId,seq,duration:Math.round(performance.now()-this.startedAt),blob,...(this.needsTranscription?{needsTranscription:true}:{})};
+    this.durationMs=chunk.duration;
     // 序号只在当前页面已接管该分段后推进，失败段与 stop 产生的尾段都可恢复。
     localPending.set(chunk.key,chunk);this.seq++;
     this.queue=this.queue.then(async()=>{
@@ -212,13 +231,24 @@ export class ClassroomRecorder {
     });
   }
   stop(){if(this.stopPromise)return this.stopPromise;if(!this.running)return Promise.resolve();return this.stopPromise=this.finishStop();}
+  async interruptStopped(){
+    if(!this.stopping||this.running||this.interrupted)return;
+    if(!this.interruptPromise)this.interruptPromise=interruptRecording({recordingId:this.rec.id,chunks:this.seq,durationMs:this.durationMs,needsTranscription:this.needsTranscription}).then(()=>{this.interrupted=true;}).finally(()=>{this.interruptPromise=undefined;});
+    await this.interruptPromise;
+  }
   async finishStop(){
     this.stopping=true;if(!this.asrReady||this.asrPending.length)this.markTranscriptionGap();this.onState({upload:'正在保存最后一段录音'});clearInterval(this.timer);clearInterval(this.uploadTimer);
     if(this.media.state!=='inactive')this.media.stop();await this.mediaStopped;
     this.node.port.postMessage('flush');await new Promise(resolve=>setTimeout(resolve,60));if(this.ws?.readyState===WebSocket.OPEN)this.ws.send(JSON.stringify({type:'finish'}));
-    await this.queue;this.running=false;this.cleanup(false);await api(`/recordings/${this.rec.id}/interrupt`,{method:'POST',body:{chunks:this.seq,...(this.needsTranscription?{needsTranscription:true}:{})}}).catch(()=>{});
-    try{if(this.localSaveError)throw this.localSaveError;let left;do{left=await flushPending(this.userId,()=>{},this.rec.id);}while(left);this.onState({upload:'正在处理回放音频'});await api(`/recordings/${this.rec.id}/finish`,{method:'POST',body:{chunks:this.seq,...(this.needsTranscription?{needsTranscription:true}:{})}});this.onState({upload:'录音已保存，可以回放'});}
-    catch(error){this.onState({upload:`${error.message}；请使用“恢复保存”重试`});throw error;}
+    await this.queue;this.running=false;this.cleanup(false);
+    if(this.backgroundSave){
+      try{await rememberStopped({userId:this.userId,recordingId:this.rec.id,chunks:this.seq,durationMs:this.durationMs,needsTranscription:this.needsTranscription});this.onState({upload:this.localSaveError?.message||'录音已暂停'});}
+      catch(error){this.onState({upload:error.message,error:true});}
+      finally{this.interruptStopped().catch(error=>this.onState({upload:error.message,error:true}));this.onStopped?.();if(this.ws)setTimeout(()=>this.ws?.close(),125000);}
+      return;
+    }
+    try{await this.interruptStopped();if(this.localSaveError)throw this.localSaveError;let left;do{left=await flushPending(this.userId,()=>{},this.rec.id);}while(left);this.onState({upload:'正在处理回放音频'});await recordingAPI(`/recordings/${this.rec.id}/finish`,{method:'POST',body:{chunks:this.seq,...(this.needsTranscription?{needsTranscription:true}:{})}});this.onState({upload:'录音已保存，可以回放'});}
+    catch(error){this.onState({upload:error.message});throw error;}
     finally{this.onStopped?.();if(this.ws)setTimeout(()=>this.ws?.close(),125000);}
   }
   cleanup(closeSocket=true){clearInterval(this.timer);clearInterval(this.uploadTimer);clearTimeout(this.asrRetryTimer);if(this.onPageHide)window.removeEventListener('pagehide',this.onPageHide);this.running=false;this.stream?.getTracks().forEach(t=>t.stop());this.source?.disconnect();this.node?.disconnect();this.context?.close();this.wake?.release();if(closeSocket)this.ws?.close();}

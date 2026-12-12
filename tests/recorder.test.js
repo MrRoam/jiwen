@@ -74,6 +74,11 @@ test('尾段尚未完成时 needed 状态持续刷新，转成 completed 后停�
   assert.equal(transcriptionPollDelay([{transcription_status:'failed'}]),null);
 });
 
+test('无需转写的录音也持续刷新后台回放状态，准备好后停止刷新',()=>{
+  for(const row of [{status:'processing'},{status:'interrupted',expected_chunks:2}])assert.equal(transcriptionPollDelay([{...row,transcription_status:'idle'}]),2000);
+  assert.equal(transcriptionPollDelay([{status:'ready',transcription_status:'idle'}]),null);
+});
+
 test('额度阻塞等待恢复日期后刷新，到期仍阻塞最多每分钟刷新且长等待不溢出',()=>{
   const at=Date.parse('2026-10-01T12:00:00Z');
   assert.equal(transcriptionPollDelay([{transcription_status:'blocked',transcription_retry_at:'2026-10-01T14:00:00Z'}],at),2*3600000+60000);
@@ -86,4 +91,11 @@ test('额度阻塞等待恢复日期后刷新，到期仍阻塞最多每分钟�
 test('旧录音缺少文字仍可手动补转写，正常录音及完成的静音录音不增加入口',()=>{
   const lesson={recordings:[{id:'healthy',status:'ready',duration_ms:60000,transcription_status:'idle'},{id:'old-empty',status:'ready',duration_ms:60000,transcription_status:'idle'},{id:'silent-completed',status:'ready',duration_ms:60000,transcription_status:'completed'},{id:'interrupted',status:'interrupted',duration_ms:60000,transcription_status:'idle'},{id:'gap',status:'ready',duration_ms:60000,transcription_status:'needed'}],segments:[{recording_id:'healthy',text:'课堂讲解'},{recording_id:'old-empty',text:'  '}]};
   assert.deepEqual(transcriptionRecoveryRows(lesson).map(row=>row.id),['old-empty','gap']);
+});
+
+test('未启用补转时停止等待缺字，保存和分段恢复独立推进',()=>{
+  const row={status:'ready',transcription_status:'needed'};
+  assert.equal(transcriptionPollDelay([row],0,false),null);
+  assert.equal(transcriptionPollDelay([{...row,status:'processing'}],0,false),2000);
+  assert.equal(transcriptionPollDelay([{...row,status:'interrupted',expected_chunks:2,received:1}],0,false),null);
 });

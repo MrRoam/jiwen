@@ -1,15 +1,17 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {ClassroomRecorder,clearPending,exportPending,flushPending,importPending,pendingCount,recoverPending,retryLocalPending,volatilePendingCount} from '../src/recorder.js';
+import {stoppedRecordings} from '../src/recording-jobs.js';
 
-const queue=new Map(),originalDB=globalThis.indexedDB;
+const queue=new Map(),jobs=new Map(),originalDB=globalThis.indexedDB;
 let failWrite=()=>false,failDelete=false,unavailableDB=false;
-const db={transaction(){
+const db={transaction(name){
   if(unavailableDB)throw new DOMException('Database unavailable','UnknownError');
+  const data=name==='recordings'?jobs:queue;
   const tx={objectStore(){return {
-    getAll(){const request={};queueMicrotask(()=>{request.result=[...queue.values()];request.onsuccess();});return request;},
-    put(value){queueMicrotask(()=>{if(failWrite(value)){tx.error=new DOMException('Storage full','QuotaExceededError');tx.onabort?.();}else{queue.set(value.key,value);tx.oncomplete?.();}});},
-    delete(key){queueMicrotask(()=>{if(failDelete){tx.error=new DOMException('Storage unavailable','UnknownError');tx.onabort?.();}else{queue.delete(key);tx.oncomplete?.();}});}
+    getAll(){const request={};queueMicrotask(()=>{request.result=[...data.values()];request.onsuccess();});return request;},
+    put(value){queueMicrotask(()=>{if(name!=='recordings'&&failWrite(value)){tx.error=new DOMException('Storage full','QuotaExceededError');tx.onabort?.();}else{data.set(value.key,value);tx.oncomplete?.();}});},
+    delete(key){queueMicrotask(()=>{if(failDelete){tx.error=new DOMException('Storage unavailable','UnknownError');tx.onabort?.();}else{data.delete(key);tx.oncomplete?.();}});}
   };}};return tx;
 }};
 globalThis.indexedDB={open(){const request={result:db};queueMicrotask(()=>request.onsuccess());return request;}};
@@ -38,6 +40,27 @@ function environment(t,id){
   t.after(async()=>{failWrite=()=>false;failDelete=false;unavailableDB=false;await clearPending(recorder.userId);recorder.cleanup();});
   return {recorder,uploaded,states,requests,requestDetails,get stopped(){return stopped;},get tracksStopped(){return tracksStopped;},get expectedChunks(){return expectedChunks;}};
 }
+
+test('暂停只等待本机尾段保存，立即交接结束信息，不等待挂起的上传',async t=>{
+  const {recorder,uploaded,requestDetails}=environment(t,'background-stop'),serverFetch=globalThis.fetch;recorder.backgroundSave=true;
+  let release;
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(options?.method==='PUT')await new Promise(resolve=>{release=resolve;});
+    return serverFetch(url,options);
+  });
+  recorder.saveChunk(new Blob(['first']));await recorder.queue;await new Promise(resolve=>setImmediate(resolve));
+  await recorder.stop();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(recorder.running,false);assert.equal(recorder.media.state,'inactive');assert.deepEqual(uploaded,[]);
+  const interrupt=requestDetails.find(request=>request.url.endsWith('/interrupt'));
+  assert.equal(JSON.parse(interrupt.options.body).chunks,2,'上传挂起也应立即通知后端已结束');
+  assert.ok(!requestDetails.some(request=>request.url.endsWith('/finish')));
+  const tasks=await stoppedRecordings(recorder.userId);assert.equal(tasks.length,1);assert.equal(tasks[0].chunks,2);assert.ok(tasks[0].durationMs>=5000);
+  // 释放上传请求后仍按原序号完成；停止没有把尾段或任务交给网络请求持有。
+  release();await new Promise(resolve=>setImmediate(resolve));
+  const remaining=flushPending(recorder.userId);await new Promise(resolve=>setImmediate(resolve));release();await remaining;
+  assert.deepEqual(uploaded,['first','tail']);
+});
 
 test('中间分段落盘失败立即停止采集，失败段及停止尾段按原序号恢复',async t=>{
   const env=environment(t,'middle'),{recorder,uploaded,states,requests}=env;

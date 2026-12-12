@@ -23,6 +23,7 @@ export function usageResetText(value,language=getLocale()){
 }
 
 export function audioRemainingText(asr,language=getLocale()){
+  if(asr?.trialCapacityReached)return t('试用人数太多了',{},language);
   const remaining=asr?.remainingSeconds,limit=asr?.limitSeconds;
   if(!Number.isFinite(remaining)||!Number.isFinite(limit)||remaining<0||limit<=0)return t('暂时无法读取',{},language);
   if(remaining===0)return t('转写体验已用完',{},language);

@@ -15,6 +15,7 @@ import {createLifecycle} from './lifecycle.js';
 import {appendDeletion} from './backup.js';
 import {createWorkQueue} from './work-queue.js';
 import {createTranscriptionRecovery} from './transcription-recovery.js';
+import {createRecordingSaver} from './recording-save.js';
 import {createASRStartQueue} from './asr-start-queue.js';
 import express from 'express';
 import { createServer } from 'node:http';
@@ -30,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import ffmpeg from 'ffmpeg-static';
 import { openDatabase } from './db.js';
 import { AudioTimeline } from './audio-timeline.js';
-import { snapshotContext, modelMessages, resolveContext } from './context.js';
+import {registerConversations} from './conversations.js';
 import { paraformer, testService } from './providers.js';
 import {localASR,testLocalASR} from './local-asr.js';
 import {createImportanceService} from './importance.js';
@@ -40,6 +41,10 @@ import {registerPaymentInterestRoutes} from './payment-interest.js';
 import {createPresence,createConsole} from './console.js';
 import {createLocalConsole} from './local-console.js';
 import {createCosts} from './costs.js';
+import {processEvent,observeProcess} from './process-events.js';
+
+observeProcess('application');
+import {createASRCostBudget} from './asr-cost-budget.js';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const mode=runtimeMode(),personal=mode==='personal';
@@ -59,6 +64,7 @@ writeFileSync(runtimeFile,JSON.stringify({pid:process.pid}),{flag:'wx'});
 process.once('exit',()=>{try{if(JSON.parse(readFileSync(runtimeFile,'utf8')).pid===process.pid)rmSync(runtimeFile);}catch{}});
 const db=openDatabase(dataDir),app=express(),server=createServer(app);
 const costs=createCosts(db);
+const asrCostBudget=createASRCostBudget(db,{limitCny:quotaMode==='trial'?Number(process.env.TRIAL_ASR_BUDGET_CNY??200):null,pricePerSecondCny:process.env.ASR_PRICE_PER_SECOND_CNY?Number(process.env.ASR_PRICE_PER_SECOND_CNY):null});
 // 暂停 Jev 功能；仅显式启用时才读取密钥和处理队列。
 const jevEnabled=process.env.JEV_ENABLED==='true';
 const jevOptions=jevEnabled?{}:{key:''};
@@ -85,7 +91,8 @@ if(adminEmail&&!validEmail(adminEmail))throw new Error('ADMIN_EMAIL 格式不正
 const globalDaily=Number(process.env.GLOBAL_DAILY_QUESTIONS||800),perMinute=Number(process.env.GLOBAL_REQUESTS_PER_MINUTE||18);
 if(![questionLimit,globalDaily,perMinute].every(n=>Number.isSafeInteger(n)&&n>0))throw new Error('问答额度必须是正整数。');
 const reserveRequest=requestBudget(db,{perUser:questionLimit,daily:globalDaily,perMinute,unlimited:personal});
-const reserveAudio=audioBudget(db,{perUser:audioLimit,globalDaily:Number(process.env.GLOBAL_DAILY_ASR_SECONDS||360000),mode:quotaMode,unlimited:personal});
+const reserveAudio=audioBudget(db,{perUser:audioLimit,globalDaily:Number(process.env.GLOBAL_DAILY_ASR_SECONDS||360000),mode:quotaMode,costBudget:asrCostBudget,unlimited:personal});
+function currentAudioPricing(){return {local:localMode,model:asrModel,baseUrl:asrUrl};}
 const asrStarts=createASRStartQueue({startsPerSecond:Number(process.env.ASR_STARTS_PER_SECOND||15)});
 function applyServiceConfig(){
   serviceEnv=serviceConfig.env();
@@ -133,7 +140,7 @@ recovery=createTranscriptionRecovery({db,dataDir,getUrl:()=>localUrl,
     const target=Math.ceil(endMs/1000)*1000,delta=Math.max(0,target-charged);
     if(!delta)return;
     let permit=recoveryCharges.get(row.id);
-    if(!permit){const sessionId=id();permit=reserveAudio.open(row.user_id,sessionId,(seconds,{day})=>{run('UPDATE recordings SET transcription_charged_ms=transcription_charged_ms+? WHERE id=?',seconds*1000,row.id);costs.recordAudio(sessionId,{seconds,day,local:true});});recoveryCharges.set(row.id,permit);}
+    if(!permit){const sessionId=id();permit=reserveAudio.open(row.user_id,sessionId,(seconds,{day})=>{run('UPDATE recordings SET transcription_charged_ms=transcription_charged_ms+? WHERE id=?',seconds*1000,row.id);costs.recordAudio(sessionId,{seconds,day,local:true});},{local:true});recoveryCharges.set(row.id,permit);}
     const result=permit.send(Buffer.alloc(delta*32),()=>true);
     if(!result.accepted)throw Object.assign(new Error(result.error||'补转写额度不足，请稍后重试。'),{status:429,code:result.code});
   },
@@ -265,7 +272,7 @@ app.post('/api/auth/:action',async(req,res)=>{
   if(!user||!verifyPassword(password,user.password))return res.status(401).json({error:'邮箱或密码不正确。'});
   session(res,user.id);res.json({id:user.id,email:user.email});
 });
-function publicConfig(){return {mode,apiConfigEnabled,asrReady,jevEnabled,jevReady:importance.ready,llmReady:answerRouter.ready,asrProvider:localMode?'local':'remote',asrModel:localMode?serviceEnv.LOCAL_ASR_MODEL:asrModel,asrQuotaMode:personal?null:quotaMode,trialAudioSeconds:quotaMode==='trial'?trialAudioSeconds:null,registrationOpen:!personal,registrationRequiresVerification:!personal,dailyQuestions:personal?null:questionLimit,mailReady:!personal&&mailConfigured(),legal:currentLegal()};}
+function publicConfig(){return {mode,localRecoveryEnabled,apiConfigEnabled,asrReady,jevEnabled,jevReady:importance.ready,llmReady:answerRouter.ready,asrProvider:localMode?'local':'remote',asrModel:localMode?serviceEnv.LOCAL_ASR_MODEL:asrModel,asrQuotaMode:personal?null:quotaMode,trialAudioSeconds:quotaMode==='trial'?trialAudioSeconds:null,registrationOpen:!personal,registrationRequiresVerification:!personal,dailyQuestions:personal?null:questionLimit,mailReady:!personal&&mailConfigured(),legal:currentLegal()};}
 app.get('/api/legal',(req,res)=>personal?res.sendStatus(404):res.json(currentLegal()));
 app.get('/api/me',(req,res)=>{let user=userFor(req);if(personal&&!user){session(res,owner.id);user=owner;}if(user)resumePendingTranscriptions(user.id);res.json({user:user?{id:user.id,email:user.email,personal,isAdmin:personal||isAdmin(db,user,adminEmail),legalVersion:personal?null:get('SELECT version FROM legal_consents WHERE user_id=? AND version=?',user.id,currentLegal().version)?.version||null}:null,config:publicConfig()});});
 app.use('/api',(req,res,next)=>{req.user=userFor(req);if(!req.user)return res.status(401).json({error:'请先登录。'});next();});
@@ -300,7 +307,7 @@ function requireAdmin(req,res,next){if(!apiConfigEnabled)return res.status(403).
 const adminConsole=createConsole({db,presence,
   state:()=>({active,liveASR,chatBusy,finalizing,playback:playbackFiles,readers:audioReaders,tests:serviceTests,background:jevEnabled?get("SELECT (SELECT COUNT(*) FROM importance_results WHERE status IN ('queued','processing'))+(SELECT COUNT(*) FROM teacher_question_results WHERE status IN ('queued','processing')) n").n:0}),
   audioUsage:()=>reserveAudio.globalUsage(),storageUsage:()=>storage.usage(''),questionLimit:globalDaily,
-  costUsage:(day,seconds)=>costs.snapshot(day,seconds,{asr:{local:localMode,model:asrModel,baseUrl:asrUrl},llm:routingConfig(serviceEnv).fallback}),
+  costUsage:(day,seconds)=>({...costs.snapshot(day,seconds,{asr:currentAudioPricing(),llm:routingConfig(serviceEnv).fallback}),trialASRBudget:quotaMode==='trial'?asrCostBudget.usage(currentAudioPricing()):null}),
   asrConcurrency:Number(process.env.MAX_ASR_CONCURRENCY||50),
   services:()=>({asr:{configured:asrReady,model:localMode?serviceEnv.LOCAL_ASR_MODEL:asrModel},llm:{configured:answerRouter.ready,model:answerRouter.status().enabled?'OpenRouter → '+answerRouter.status().fallbackModel:answerRouter.status().fallbackModel}})
 });
@@ -310,7 +317,7 @@ function restartFromConsole(req,res){
   if(!status.supported)return res.status(503).json({error:'当前启动方式不支持页面重启，请使用 npm start 或 npm run dev 启动。'});
   if(status.blockers||recovery.busy())return res.status(409).json({error:'仍有录音、补转写、待恢复录音、保存、回放或处理任务，请结束后再重启。'});
   restarting=true;
-  res.once('finish',()=>process.send({type:'restart'},error=>{if(error){restarting=false;return;}shutdown();}));
+  res.once('finish',()=>process.send({type:'restart'},error=>{if(error){restarting=false;return;}shutdown('administrator-restart');}));
   res.json({ok:true,instanceId:adminConsole.snapshot().instanceId});
 }
 function configIdle(req,res,next){if(active.size||liveASR.size||finalizing.size||chatBusy.size||serviceTests.size||recovery.busy())return res.status(409).json({error:'有人正在录音、补转写、保存、回答或测试，请结束后再修改 API 配置。'});next();}
@@ -328,6 +335,7 @@ app.post('/api/services/test',async(req,res)=>{
   const service=req.body.service;
   if(service==='jev'&&!jevEnabled)return res.status(503).json({error:'Jev 功能已暂停。'});
   if(!['asr','llm','jev'].includes(service))return res.status(400).json({error:'请选择转写或问答服务。'});
+  if(service==='asr'){const error=asrCostBudget.check(1,currentAudioPricing());if(error)return res.status(429).json(error);}
   const token=`${req.user.id}:${service}`;
   if(serviceTests.has(token))return res.status(409).json({error:'正在测试，请稍候。'});
   if(service==='llm'&&!answerRouter.ready)return res.status(503).json({error:'问答服务尚未配置。'});
@@ -372,61 +380,18 @@ app.post('/api/lessons',(req,res)=>{
   const lid=id();run('INSERT INTO lessons(id,user_id,title,created_at,demo) VALUES(?,?,?,?,0)',lid,req.user.id,String(req.body.title||'未命名课堂').slice(0,80),now());lifecycle.created(lid);
   if(req.body.importanceEnabled===true)importance.setEnabled(lid,true);res.json({id:lid});
 });
+app.get('/api/lessons/:lessonId/progress',(req,res)=>{
+  const row=lesson(req,res);if(!row)return;
+  const recordings=all(`SELECT r.*,
+    CASE WHEN status='interrupted' THEN (SELECT COUNT(*) FROM chunks WHERE recording_id=r.id) END AS received
+    FROM recordings r WHERE lesson_id=? ORDER BY offset_ms`,row.id);
+  res.json({recordings,localRecoveryEnabled});
+});
 app.get('/api/lessons/:lessonId',(req,res)=>{const row=lesson(req,res);if(!row)return;res.json({...row,recordings:all('SELECT * FROM recordings WHERE lesson_id=? ORDER BY offset_ms',row.id),segments:all('SELECT * FROM segments WHERE lesson_id=? ORDER BY start_ms',row.id),conversations:all('SELECT id,title,anchor_ms,created_at FROM conversations WHERE lesson_id=? ORDER BY created_at DESC',row.id)});});
 app.patch('/api/lessons/:lessonId',(req,res)=>{const row=lesson(req,res);if(!row)return;const title=String(req.body.title||'').trim().slice(0,80);if(!title)return res.status(400).json({error:'请输入课堂名称。'});run('UPDATE lessons SET title=? WHERE id=?',title,row.id);res.json({ok:true});});
 app.delete('/api/lessons/:lessonId',(req,res)=>{const row=lesson(req,res);if(!row)return;try{const recordingIds=deleteLesson(row);res.json({ok:true,recordingIds});}catch(error){res.status(error.status||500).json({error:error.message});}});
 
-app.post('/api/lessons/:lessonId/conversations',(req,res)=>{
-  const row=lesson(req,res);if(!row)return;
-  const anchor=Number(req.body.anchorMs);if(!Number.isFinite(anchor)||anchor<0||anchor>86400000)return res.status(400).json({error:'课堂时间无效。'});
-  const segments=all('SELECT * FROM segments WHERE lesson_id=? ORDER BY start_ms',row.id);
-  const selected=req.body.selectedId||null;if(selected&&!segments.some(s=>s.id===selected))return res.status(400).json({error:'所选转写不属于此课堂。'});
-  const quotes=req.body.quotes??[];
-  if(!Array.isArray(quotes)||quotes.length>20||quotes.some(q=>!q||typeof q.text!=='string'||!q.text.trim()||!segments.some(s=>s.id===q.id&&s.text.includes(q.text)))||quotes.reduce((n,q)=>n+q.text.length,0)>6000)return res.status(400).json({error:'引用无效或过长，请重新选择（最多 20 处、6000 字）。'});
-  const verified=quotes.map(q=>{const s=segments.find(s=>s.id===q.id);return {id:s.id,text:q.text,startMs:s.start_ms,endMs:s.end_ms};});
-  const snapshot=snapshotContext(segments,verified[0]?.startMs??anchor,selected,verified),cid=id();run('INSERT INTO conversations VALUES(?,?,?,?,?,?)',cid,row.id,String(req.body.title||'新问题').slice(0,60),snapshot.anchorMs,JSON.stringify(snapshot),now());res.json({id:cid,snapshot});
-});
-function classroomContext(row){return resolveContext(JSON.parse(row.snapshot),all('SELECT * FROM segments WHERE lesson_id=? ORDER BY start_ms',row.lesson_id));}
-app.get('/api/conversations/:conversationId',(req,res)=>{const row=conversation(req,res);if(!row)return;res.json({...row,snapshot:classroomContext(row),messages:all('SELECT * FROM messages WHERE conversation_id=? ORDER BY rowid',row.id)});});
-// 编辑问题创建独立分支，保留原对话及其后续回答。
-app.post('/api/conversations/:conversationId/fork',(req,res)=>{
-  const row=conversation(req,res);if(!row)return;
-  if(chatBusy.has(row.id))return res.status(409).json({error:'请先停止当前回答。'});
-  const history=all('SELECT * FROM messages WHERE conversation_id=? ORDER BY rowid',row.id);
-  const index=history.findIndex(m=>m.id===req.body.messageId&&m.role==='user');
-  if(index<0)return res.status(400).json({error:'找不到要修改的问题。'});
-  const title=String(req.body.title||'').trim();if(!title||title.length>4000)return res.status(400).json({error:'问题需为 1～4000 字。'});
-  const cid=id();run('INSERT INTO conversations VALUES(?,?,?,?,?,?)',cid,row.lesson_id,title.slice(0,60),row.anchor_ms,row.snapshot,now());
-  for(const m of history.slice(0,index))run('INSERT INTO messages VALUES(?,?,?,?,?,?)',id(),cid,m.role,m.content,m.status,m.created_at);
-  res.json({id:cid});
-});
-app.post('/api/conversations/:conversationId/stop',(req,res)=>{
-  const row=conversation(req,res);if(!row)return;
-  const task=chatControllers.get(row.id);if(task){task.stopped=true;task.controller.abort();}
-  res.json({ok:true});
-});
-app.post('/api/conversations/:conversationId/messages',async(req,res)=>{
-  const row=conversation(req,res);if(!row)return;
-  if(!answerRouter.ready)return res.status(503).json({error:'问答服务尚未配置，请在侧栏「API 配置」中保存并测试。'});
-  const content=String(req.body.content||'').trim();if(!content||content.length>4000)return res.status(400).json({error:'问题需为 1～4000 字。'});
-  if(chatBusy.has(row.id))return res.status(409).json({error:'这段对话正在回答，请稍候。'});
-  const history=all('SELECT * FROM messages WHERE conversation_id=? ORDER BY rowid',row.id);if(history.reduce((n,m)=>n+m.content.length,0)>48000)return res.status(400).json({error:'这段对话已较长，请新建问题继续。'});
-  chatBusy.add(row.id);
-  const waiting=new AbortController();res.on('close',()=>{if(!res.writableEnded)waiting.abort();});
-  const task={controller:waiting,stopped:false};chatControllers.set(row.id,task);
-  let permit;
-  try{permit=await reserveRequest.acquire(req.user.id,waiting.signal);}catch(error){chatBusy.delete(row.id);chatControllers.delete(row.id);if(waiting.signal.aborted){if(!res.destroyed)res.end();return;}throw error;}
-  if(permit.error){chatBusy.delete(row.id);chatControllers.delete(row.id);return res.status(429).json({error:permit.error});}
-  const snapshot=classroomContext(row);run('UPDATE conversations SET snapshot=? WHERE id=?',JSON.stringify(snapshot),row.id);
-  console.info(JSON.stringify({event:'question-context',conversationId:row.id,at:now(),anchorMs:snapshot.anchorMs,segmentCount:snapshot.segments.length,firstMs:snapshot.segments[0]?.startMs,lastMs:snapshot.segments.at(-1)?.endMs}));
-  const mid=id(),aid=id();run('INSERT INTO messages VALUES(?,?,?,?,?,?)',mid,row.id,'user',content,'complete',now());run('INSERT INTO messages VALUES(?,?,?,?,?,?)',aid,row.id,'assistant','','streaming',now());
-  chatBusy.add(row.id);res.setHeader('Content-Type','text/event-stream');res.setHeader('X-Accel-Buffering','no');res.flushHeaders();const emit=value=>{if(!res.destroyed)res.write(`data: ${JSON.stringify(value)}\n\n`);};
-  const controller=waiting,timeout=setTimeout(()=>controller.abort(),90000);let answer='';
-  emit({type:'started',userId:mid,assistantId:aid,snapshot});
-  try{await answerRouter.answer({userId:req.user.id,permit,messages:modelMessages(snapshot,[...history,{role:'user',content,status:'complete'}],req.body.locale),signal:controller.signal,onText:text=>{if(Buffer.byteLength(answer)+Buffer.byteLength(text)>64*1024){controller.abort();throw new Error('回答过长，已保存收到的内容。');}answer+=text;emit({type:'delta',text});}});if(task.stopped)throw new DOMException('Stopped','AbortError');if(!answer)throw new Error('问答服务没有返回内容，请重试。');run("UPDATE messages SET content=?,status='complete' WHERE id=?",answer,aid);emit({type:'done'});}
-  catch(error){run("UPDATE messages SET content=?,status=? WHERE id=?",answer,task.stopped?'stopped':'failed',aid);if(task.stopped)emit({type:'done',stopped:true});else emit({type:'error',error:error.name==='AbortError'?'回答中断或超时，已保存收到的内容。':error.message});}
-  finally{permit.release();clearTimeout(timeout);chatBusy.delete(row.id);chatControllers.delete(row.id);res.end();}
-});
+registerConversations(app,{db,lesson,conversation,chatBusy,chatControllers,reserveRequest,answerRouter,id,now});
 
 app.post('/api/lessons/:lessonId/recordings',(req,res)=>{
   const row=lesson(req,res);if(!row)return;
@@ -435,13 +400,13 @@ app.post('/api/lessons/:lessonId/recordings',(req,res)=>{
   const offset=get('SELECT COALESCE(MAX(offset_ms+duration_ms),0) AS t FROM recordings WHERE lesson_id=?',row.id).t,rid=id();
   let permit;try{permit=storage.begin(rid,req.user.id);}catch(error){return res.status(error.status||500).json({error:error.message});}
   try{mkdirSync(path.join(dataDir,rid),{recursive:true});run('INSERT INTO recordings(id,lesson_id,offset_ms,mime,created_at) VALUES(?,?,?,?,?)',rid,row.id,offset,mime,now());}catch(error){storage.release(rid);rmSync(path.join(dataDir,rid),{recursive:true,force:true});throw error;}
-  const timer=setTimeout(()=>{liveASR.get(rid)?.close();active.delete(rid);run("UPDATE recordings SET status='interrupted' WHERE id=? AND status='recording'",rid);storage.release(rid);recovery.notify();},permit.maxSeconds*1000+60000);timer.unref();active.set(rid,{userId:req.user.id,timer,started:Date.now()});recovery.notify();res.json({id:rid,offsetMs:offset,maxSeconds:permit.maxSeconds,asrReady});
+  const timer=setTimeout(()=>{liveASR.get(rid)?.close();active.delete(rid);run("UPDATE recordings SET status='interrupted' WHERE id=? AND status='recording'",rid);storage.release(rid);recovery.notify();},permit.maxSeconds*1000+60000);timer.unref();active.set(rid,{userId:req.user.id,timer,started:Date.now()});recovery.notify();const costError=asrCostBudget.check(1,currentAudioPricing());res.json({id:rid,offsetMs:offset,maxSeconds:permit.maxSeconds,asrReady:asrReady&&!costError,asrUnavailableReason:costError?.error,trialCapacityReached:costError?.code==='trial_capacity_reached'});
 });
 app.put('/api/recordings/:recordingId/chunks/:seq',express.raw({type:'application/octet-stream',limit:'8mb'}),(req,res)=>{
   const row=recording(req,res);if(!row)return;
   const seq=Number(req.params.seq);if(!Number.isInteger(seq)||seq<0||seq>12000||!Buffer.isBuffer(req.body)||!req.body.length)return res.status(400).json({error:'录音分段无效。'});
   const hash=createHash('sha256').update(req.body).digest('hex'),existing=get('SELECT * FROM chunks WHERE recording_id=? AND seq=?',row.id,seq);
-  if(existing){if(existing.hash!==hash)return res.status(409).json({error:'录音分段内容冲突。'});const file=path.join(dataDir,row.id,`${seq}.chunk`);if(!existsSync(file)){try{storage.preflight(row.id,req.user.id,req.body.length);writeFileSync(file+'.tmp',req.body);renameSync(file+'.tmp',file);}catch(error){return res.status(error.status||500).json({error:error.message});}}if(req.headers['x-needs-transcription']==='true')markTranscriptionGap(row.id);return res.json({ok:true});}
+  if(existing){if(existing.hash!==hash)return res.status(409).json({error:'录音分段内容冲突。'});const file=path.join(dataDir,row.id,`${seq}.chunk`);if(!existsSync(file)){try{storage.preflight(row.id,req.user.id,req.body.length);writeFileSync(file+'.tmp',req.body);renameSync(file+'.tmp',file);}catch(error){return res.status(error.status||500).json({error:error.message});}}if(req.headers['x-needs-transcription']==='true')markTranscriptionGap(row.id);recordingSaver.notify();return res.json({ok:true});}
   if(recovery.busy(row.id))return res.status(409).json({error:'录音正在补转写，请结束后再补传。'});
   if(audioReaders.has(row.id)||playbackFiles.has(row.id))return res.status(409).json({error:'录音正在回放或下载，请结束后再补传。'});
   if(finalizing.has(row.id)||row.status==='processing')return res.status(409).json({error:'录音正在处理，请稍候。'});
@@ -450,9 +415,11 @@ app.put('/api/recordings/:recordingId/chunks/:seq',express.raw({type:'applicatio
   const duration=Number(req.headers['x-duration-ms']);if(!Number.isFinite(duration)||duration<0||duration>10860000)return res.status(400).json({error:'录音时长无效。'});
   let permit;try{permit=storage.onChunk(row.id,req.user.id,req.body.length,duration);}catch(error){return res.status(error.status||500).json({error:error.message,code:error.code});}
   const destination=path.join(dataDir,row.id,`${seq}.chunk`);
-  try{writeFileSync(destination+'.tmp',req.body);renameSync(destination+'.tmp',destination);db.exec('BEGIN IMMEDIATE');try{run('INSERT INTO chunks VALUES(?,?,?,?)',row.id,seq,req.body.length,hash);run("UPDATE recordings SET duration_ms=MAX(duration_ms,?),status=CASE WHEN status='ready' THEN 'interrupted' ELSE status END WHERE id=?",duration,row.id);if(req.headers['x-needs-transcription']==='true'||row.status==='ready')markTranscriptionGap(row.id);lifecycle.touch(row.lesson_id);db.exec('COMMIT');}catch(error){db.exec('ROLLBACK');throw error;}res.json({ok:true,stopSoon:permit.stopSoon});}
+  try{writeFileSync(destination+'.tmp',req.body);renameSync(destination+'.tmp',destination);db.exec('BEGIN IMMEDIATE');try{run('INSERT INTO chunks VALUES(?,?,?,?)',row.id,seq,req.body.length,hash);run("UPDATE recordings SET duration_ms=MAX(duration_ms,?),save_error='',save_retry_at=0,status=CASE WHEN status='ready' THEN 'interrupted' ELSE status END WHERE id=?",duration,row.id);if(req.headers['x-needs-transcription']==='true'||row.status==='ready')markTranscriptionGap(row.id);lifecycle.touch(row.lesson_id);db.exec('COMMIT');}catch(error){db.exec('ROLLBACK');throw error;}storage.committedChunk(row.id,req.body.length);recordingSaver.notify();res.json({ok:true,stopSoon:permit.stopSoon});}
   catch{try{rmSync(destination+'.tmp',{force:true});}catch{}res.status(507).json({error:'服务器保存空间或文件写入异常，请停止录音并保留待同步分段后重试。',code:'storage_limit'});}
 });
+// 返回本账号所有课堂的保存任务，分段上传完后仍可继续恢复音频转换。
+app.get('/api/recordings/pending',(req,res)=>{res.json(all("SELECT r.id,r.lesson_id,r.status,r.expected_chunks,r.save_error,r.save_retry_at FROM recordings r JOIN lessons l ON l.id=r.lesson_id WHERE l.user_id=? AND r.status IN ('recording','interrupted','processing') ORDER BY r.created_at",req.user.id).map(row=>({...row,active:active.has(row.id)})));});
 app.get('/api/recordings/:recordingId',(req,res)=>{const row=recording(req,res);if(row)res.json({...row,chunks:get('SELECT COUNT(*) AS n FROM chunks WHERE recording_id=?',row.id).n,active:active.has(row.id)});});
 app.post('/api/recordings/:recordingId/transcription-gap',(req,res)=>{const row=recording(req,res);if(!row)return;markTranscriptionGap(row.id);queueTranscriptionIfNeeded(row.id);res.json({ok:true});});
 app.post('/api/recordings/:recordingId/transcribe',(req,res)=>{
@@ -462,17 +429,26 @@ app.post('/api/recordings/:recordingId/transcribe',(req,res)=>{
   try{markTranscriptionGap(row.id);res.status(202).json({ok:true,...recovery.enqueue(row.id,{force:true})});}
   catch(error){res.status(error.status||503).json({error:error.message});}
 });
-async function finalize(row,expected){
+const finalizationJobs=new Map();
+function finalize(row,expected){
+  if(finalizationJobs.has(row.id))return finalizationJobs.get(row.id);
+  const job=finalizeRecording(row,expected);finalizationJobs.set(row.id,job);
+  const done=()=>finalizationJobs.delete(row.id);job.then(done,done);return job;
+}
+function recordingChunks(row,expected){
   expected=Math.max(expected||0,row.expected_chunks||0)||undefined;
-  if(finalizing.has(row.id))throw new Error('录音正在处理，请稍候。');
-  if(recovery.busy(row.id))throw new Error('录音正在补转写，请结束后再恢复保存。');
-  if(audioReaders.has(row.id)||playbackFiles.has(row.id))throw new Error('录音正在回放或下载，请结束后再恢复保存。');
   if(active.has(row.id)&&expected===undefined)throw new Error('这段录音仍在其他页面进行，请先停止录音再恢复保存。');
   const chunks=all('SELECT * FROM chunks WHERE recording_id=? ORDER BY seq',row.id);
   if(!chunks.length)throw new Error('尚未收到音频，请先恢复上传。');
   if(expected!==undefined&&chunks.length!==expected)throw new Error('还有录音分段没有上传，请恢复上传后再试。');
   if(chunks.some((chunk,index)=>chunk.seq!==index||!existsSync(path.join(dataDir,row.id,`${chunk.seq}.chunk`))))throw new Error('旧录音的原始分段已缺失，补传内容和已有回放已保留，暂时无法合并完整录音。');
-  finalizing.add(row.id);const a=active.get(row.id);if(a)clearTimeout(a.timer);active.delete(row.id);liveASR.get(row.id)?.finish();run("UPDATE recordings SET status='processing' WHERE id=?",row.id);
+  return chunks;
+}
+async function finalizeRecording(row,expected){
+  if(recovery.busy(row.id))throw new Error('录音正在补转写，请结束后再恢复保存。');
+  if(audioReaders.has(row.id)||playbackFiles.has(row.id))throw new Error('录音正在回放或下载，请结束后再恢复保存。');
+  const chunks=recordingChunks(row,expected);
+  finalizing.add(row.id);const a=active.get(row.id);if(a)clearTimeout(a.timer);active.delete(row.id);liveASR.get(row.id)?.finish();run("UPDATE recordings SET status='processing',expected_chunks=MAX(expected_chunks,?),save_error='',save_retry_at=0 WHERE id=?",chunks.length,row.id);
   const folder=path.join(dataDir,row.id),input=path.join(folder,'source.bin'),output=path.join(folder,'audio.tmp.m4a');
   try{await conversionQueue(async()=>{const owner=get('SELECT user_id FROM lessons WHERE id=?',row.lesson_id).user_id;storage.preflight(row.id,owner,chunks.reduce((n,c)=>n+c.size,0)+Math.ceil(row.duration_ms/1000)*10000+2*1024**2,{replace:true});async function* sourceChunks(){for(const chunk of chunks)for await(const buffer of createReadStream(path.join(folder,`${chunk.seq}.chunk`)))yield buffer;}await pipeline(Readable.from(sourceChunks()),createWriteStream(input));
     await runFFmpeg(['-y','-i',input,'-vn','-ac','1','-c:a','aac','-b:a','64k','-movflags','+faststart',output],'录音处理失败，原始分段已保留，可重试。');
@@ -480,8 +456,42 @@ async function finalize(row,expected){
     // 保留原始分段，允许恢复迟到的分段，也避免转换失败破坏已有回放。
   }catch(error){run("UPDATE recordings SET status='interrupted' WHERE id=?",row.id);throw error;}finally{try{rmSync(input,{force:true});rmSync(output,{force:true});}catch{console.warn('音频临时文件清理失败，已保留原始分段。');}finally{storage.finish(row.id);finalizing.delete(row.id);queueTranscriptionIfNeeded(row.id);recovery.notify();}}
 }
-app.post('/api/recordings/:recordingId/finish',async(req,res)=>{const row=recording(req,res);if(!row)return;const expected=req.body?.chunks;if(expected!==undefined&&(!Number.isSafeInteger(expected)||expected<1||expected>12001))return res.status(400).json({error:'录音分段数量无效。'});if(req.body?.needsTranscription===true)markTranscriptionGap(row.id);const required=Math.max(expected||0,row.expected_chunks||0);if(row.status==='ready'){if(required>0&&get('SELECT COUNT(*) AS n FROM chunks WHERE recording_id=?',row.id).n!==required)return res.status(409).json({error:'还有录音分段没有上传，请恢复上传后再试。'});queueTranscriptionIfNeeded(row.id);return res.json({ok:true});}try{await finalize(row,expected);res.json({ok:true});}catch(error){res.status(409).json({error:error.message});}});
-app.post('/api/recordings/:recordingId/interrupt',(req,res)=>{const row=recording(req,res);if(!row)return;const expected=req.body?.chunks;if(expected!==undefined&&(!Number.isSafeInteger(expected)||expected<0||expected>12001))return res.status(400).json({error:'录音分段数量无效。'});if(expected!==undefined)run('UPDATE recordings SET expected_chunks=MAX(expected_chunks,?) WHERE id=?',expected,row.id);const asr=liveASR.get(row.id),incomplete=asr?!asr.finishing:(row.transcription_covered_ms===0&&row.duration_ms>0)||row.transcription_covered_ms+1000<row.duration_ms;if(req.body?.needsTranscription===true||(incomplete&&row.status!=='ready'))markTranscriptionGap(row.id);const a=active.get(row.id);if(a)clearTimeout(a.timer);active.delete(row.id);if(!asr?.finishing)asr?.close();run("UPDATE recordings SET status='interrupted' WHERE id=? AND status='recording'",row.id);storage.interrupt(row.id,req.user.id,row.duration_ms);recovery.notify();res.json({ok:true});});
+app.post('/api/recordings/:recordingId/finish',async(req,res)=>{
+  const row=recording(req,res);if(!row)return;
+  const expected=req.body?.chunks;
+  if(expected!==undefined&&(!Number.isSafeInteger(expected)||expected<1||expected>12001))return res.status(400).json({error:'录音分段数量无效。'});
+  if(req.body?.needsTranscription===true)markTranscriptionGap(row.id);
+  if(row.status==='ready'){
+    const required=Math.max(expected||0,row.expected_chunks||0);
+    if(required>0&&get('SELECT COUNT(*) AS n FROM chunks WHERE recording_id=?',row.id).n!==required)return res.status(409).json({error:'还有录音分段没有上传，请恢复上传后再试。'});
+    queueTranscriptionIfNeeded(row.id);return res.json({ok:true,status:'ready'});
+  }
+  try{
+    const chunks=recordingChunks(row,expected);
+    if(req.body?.background===true){
+      const a=active.get(row.id);if(a)clearTimeout(a.timer);active.delete(row.id);liveASR.get(row.id)?.finish();
+      run("UPDATE recordings SET expected_chunks=MAX(expected_chunks,?),status=CASE WHEN status='recording' THEN 'interrupted' ELSE status END WHERE id=?",chunks.length,row.id);
+      recordingSaver.notify();return res.status(202).json({ok:true,status:'processing'});
+    }
+    await finalize(row,expected);res.json({ok:true,status:'ready'});
+  }catch(error){res.status(409).json({error:error.message});}
+});
+app.post('/api/recordings/:recordingId/interrupt',(req,res)=>{
+  const row=recording(req,res);if(!row)return;
+  const expected=req.body?.chunks,duration=req.body?.durationMs;
+  if(expected!==undefined&&(!Number.isSafeInteger(expected)||expected<0||expected>12001))return res.status(400).json({error:'录音分段数量无效。'});
+  if(duration!==undefined&&(!Number.isSafeInteger(duration)||duration<0||duration>10860000))return res.status(400).json({error:'录音时长无效。'});
+  if(expected!==undefined)run('UPDATE recordings SET expected_chunks=MAX(expected_chunks,?) WHERE id=?',expected,row.id);
+  // 后台保存还未上传尾段时，也先保留最终时长，使继续录音的时间轴准确。
+  if(duration!==undefined)run('UPDATE recordings SET duration_ms=MAX(duration_ms,?) WHERE id=?',duration,row.id);
+  const asr=liveASR.get(row.id),incomplete=asr?!asr.finishing:(row.transcription_covered_ms===0&&row.duration_ms>0)||row.transcription_covered_ms+1000<row.duration_ms;
+  if(req.body?.needsTranscription===true||(incomplete&&row.status!=='ready'))markTranscriptionGap(row.id);
+  const a=active.get(row.id);if(a)clearTimeout(a.timer);active.delete(row.id);
+  // 明确暂停时排空实时转写尾段；离开页面的中断仍释放连接。
+  if(asr&&!asr.finishing){if(duration!==undefined)asr.finish();else asr.close();}
+  run("UPDATE recordings SET status='interrupted' WHERE id=? AND status='recording'",row.id);
+  storage.interrupt(row.id,req.user.id,duration??row.duration_ms);recovery.notify();recordingSaver.notify();res.json({ok:true});
+});
 app.post('/api/recordings/:recordingId/cancel',(req,res)=>{const row=recording(req,res);if(!row)return;if(get('SELECT COUNT(*) AS n FROM chunks WHERE recording_id=?',row.id).n)return res.status(409).json({error:'录音已有内容，请恢复保存。'});const a=active.get(row.id);if(a)clearTimeout(a.timer);active.delete(row.id);liveASR.get(row.id)?.close();storage.release(row.id);run('DELETE FROM recordings WHERE id=?',row.id);rmSync(path.join(dataDir,row.id),{recursive:true,force:true});res.json({ok:true});});
 function runFFmpeg(args,message){return new Promise((resolve,reject)=>{const child=spawn(ffmpeg,args,{windowsHide:true,stdio:'ignore'});let timeout=false,settled=false;const timer=setTimeout(()=>{timeout=true;child.kill();},180000);const settle=error=>{if(settled)return;settled=true;clearTimeout(timer);error?reject(error):resolve();};child.once('error',()=>settle(new Error('音频处理程序无法启动。')));child.once('close',code=>settle(code===0&&!timeout?null:new Error(timeout?'音频处理超时，原始分段已保留。':message)));});}
 const playbackFiles=new Map();
@@ -497,6 +507,8 @@ async function playbackFile(rid){
 app.get('/api/recordings/:recordingId/audio',async(req,res)=>{const row=recording(req,res);if(!row)return;if(row.status!=='ready')return res.status(409).json({error:'录音还未完成保存。'});try{const file=req.query.format==='mp3'?await playbackFile(row.id):path.join(dataDir,row.id,'audio.m4a');audioReaders.set(row.id,(audioReaders.get(row.id)||0)+1);let closed=false;const done=()=>{if(closed)return;closed=true;const n=(audioReaders.get(row.id)||1)-1;if(n)audioReaders.set(row.id,n);else audioReaders.delete(row.id);};res.once('close',done);res.once('finish',done);if(req.query.download==='1')res.download(file,`jiwen-${row.id}.${req.query.format==='mp3'?'mp3':'m4a'}`);else res.sendFile(file);}catch(error){res.status(503).json({error:error.message});}});
 app.get('/api/usage',(req,res)=>{
   const asr=reserveAudio.usage(req.user.id);
+  const costError=asrCostBudget.check(1,currentAudioPricing());
+  asr.trialCapacityReached=costError?.code==='trial_capacity_reached';
   // 额度明细包含本机及后台补写时长，不能由它推算云供应商费用。
   const rate=localMode?0:null;
   res.json({asrSeconds:asr.usedSeconds,estimatedAsrCost:rate===null?null:asr.usedSeconds*rate,asr,llm:reserveRequest.usage(req.user.id),storage:{...storage.usage(req.user.id),retentionDays:personal?null:storageLimits.retentionDays}});
@@ -527,10 +539,11 @@ server.on('upgrade',(req,socket,head)=>{
     console.info(JSON.stringify({event:'asr-resumed',at:now(),recordingId:rid}));
   }
   wss.handleUpgrade(req,socket,head,client=>{
+    const costError=asrCostBudget.check(1,currentAudioPricing());if(costError){client.send(JSON.stringify({type:'error',code:'quota_exhausted',error:costError.error,trialCapacityReached:costError.code==='trial_capacity_reached'}));client.close();return;}
     const usage=reserveAudio.usage(user.id);if(!personal&&(usage.remainingSeconds<=0||usage.globalRemainingSeconds<=0)){client.send(JSON.stringify({type:'error',code:'quota_exhausted',error:usage.remainingSeconds<=0?reserveAudio.personalExhausted:'全站今日转写额度已用完，录音仍会继续保存。'}));client.close();return;}
     let base=Number(url.searchParams.get('offsetMs')||0);if(!Number.isFinite(base)||base<0||base>10860000){client.close();return;}
     const timeline=new AudioTimeline(base);let packetOffset,lastDiagnostic=0,lastSegmentDiagnostic=0,pendingSentenceId=null,sentenceCount=0;
-    const uid=id(),audioPricing={local:localMode,model:asrModel,baseUrl:asrUrl},audioPermit=reserveAudio.open(user.id,uid,(seconds,{day})=>{run('UPDATE recordings SET transcription_charged_ms=transcription_charged_ms+? WHERE id=?',seconds*1000,rid);costs.recordAudio(uid,{seconds,day,...audioPricing});});let bytes=0,drainTimer,quotaExhausted=false,providerFinished=false,finishing=false;
+    const uid=id(),audioPricing=currentAudioPricing(),audioPermit=reserveAudio.open(user.id,uid,(seconds,{day})=>{run('UPDATE recordings SET transcription_charged_ms=transcription_charged_ms+? WHERE id=?',seconds*1000,rid);costs.recordAudio(uid,{seconds,day,...audioPricing});},audioPricing);let bytes=0,drainTimer,quotaExhausted=false,providerFinished=false,finishing=false;
     const emit=value=>{if(client.readyState===WebSocket.OPEN)client.send(JSON.stringify(value));};
     const providerOptions={key:asrKey,url:localMode?localUrl:asrUrl,model:asrModel,onReady:()=>emit({type:'ready'}),onSentence:s=>{
       try{storage.preflightText(user.id,Buffer.byteLength(s.text)+512);}catch{emit({type:'error',code:'storage_limit',error:'转写文本保存空间不足，录音仍继续保存，请导出或删除旧课堂。'});client.close();return;}
@@ -549,7 +562,7 @@ server.on('upgrade',(req,socket,head)=>{
       if(isBinary){
         if(quotaExhausted)return;
         const result=audioPermit.send(data,buffer=>provider.send(buffer));
-        if(result.error){quotaExhausted=true;markTranscriptionGap(rid);emit({type:'error',code:'quota_exhausted',error:result.error});finishProvider();drainTimer=setTimeout(()=>client.close(),localMode?120000:15000);return;}
+        if(result.error){quotaExhausted=true;markTranscriptionGap(rid);emit({type:'error',code:'quota_exhausted',error:result.error,trialCapacityReached:result.code==='trial_capacity_reached'});finishProvider();drainTimer=setTimeout(()=>client.close(),localMode?120000:15000);return;}
         if(result.accepted){const expectedOffset=timeline.duration?timeline.at(timeline.duration,true):0;if(Number.isFinite(packetOffset)&&packetOffset>expectedOffset+1000)markTranscriptionGap(rid);timeline.append(data.length,packetOffset);packetOffset=undefined;bytes+=data.length;if(Date.now()-lastDiagnostic>=30000){lastDiagnostic=Date.now();console.info(JSON.stringify({event:'asr-timeline',at:now(),recordingId:rid,audioMs:timeline.duration,recordingMs:timeline.at(timeline.duration,true),spans:timeline.spans.length}));}}
       }else{
         try{const message=JSON.parse(data.toString());if(message.type==='offset'&&bytes===0&&Number.isFinite(message.offsetMs)&&message.offsetMs>=0&&message.offsetMs<=10860000){base=message.offsetMs;timeline.base=base;}if(message.type==='packet'&&Number.isFinite(message.offsetMs)&&message.offsetMs>=0&&message.offsetMs<=10860000)packetOffset=message.offsetMs;if(message.type==='finish'&&!quotaExhausted){finishProvider();drainTimer=setTimeout(()=>client.close(),localMode?120000:15000);}}catch{client.close();}
@@ -565,6 +578,8 @@ else{const {createServer:createVite}=await import('vite');const vite=await creat
 app.use((error,req,res,next)=>{console.error(error.name,error.code||'request failed');if(!res.headersSent)res.status(500).json({error:'服务暂时无法完成请求，请重试。'});});
 const cleanupTimer=setInterval(()=>lifecycle.run().catch(error=>console.error('课堂清理失败:',error.name)),3600000);cleanupTimer.unref();
 const transcriptionRetryTimer=setInterval(retryExpiredTranscriptionBudgets,60000);transcriptionRetryTimer.unref();
+const recordingSaver=createRecordingSaver({db,save:finalize,canRun:()=>!restarting,
+  isBusy:rid=>active.has(rid)||finalizing.has(rid)||audioReaders.has(rid)||playbackFiles.has(rid)||recovery.busy(rid)});
 retryExpiredTranscriptionBudgets();
 const presenceTimer=setInterval(()=>presence.sweep(),30000);presenceTimer.unref();
 const consoleTimer=setInterval(()=>adminConsole.sample(),15000);consoleTimer.unref();
@@ -578,8 +593,9 @@ if(consolePort){
   console.log(`本机控制台：http://127.0.0.1:${consolePort}`);
 }
 let closing=false;
-function shutdown(){
+function shutdown(reason){
   if(closing)return;closing=true;restarting=true;
+  processEvent('application-shutdown',{reason});
   clearInterval(cleanupTimer);clearInterval(presenceTimer);clearInterval(consoleTimer);clearInterval(transcriptionRetryTimer);
   importance.close();teacherQuestions.close();presence.close();
   asrStarts.close();
@@ -587,9 +603,10 @@ function shutdown(){
   for(const task of chatControllers.values())task.controller.abort();
   const timeout=setTimeout(()=>process.exit(0),5000);timeout.unref();
   const recovered=recovery.close();
+  const saved=recordingSaver.close();
   const consoleClosed=localConsole?.close();
-  server.close(async()=>{try{await Promise.all([recovered,consoleClosed]);db.close();}finally{process.exit(0);}});
+  server.close(async()=>{try{await Promise.all([recovered,saved,consoleClosed,...finalizationJobs.values()]);db.close();}finally{process.exit(0);}});
 }
-process.on('message',message=>{if(message?.type==='shutdown')shutdown();});
-if(process.env.JIWEN_SUPERVISED==='true')process.on('disconnect',shutdown);
+process.on('message',message=>{if(message?.type==='shutdown')shutdown('supervisor-shutdown');});
+if(process.env.JIWEN_SUPERVISED==='true')process.on('disconnect',()=>shutdown('supervisor-disconnected'));
 const port=Number(process.env.PORT||4317);server.listen(port,process.env.HOST||'127.0.0.1',()=>console.log(`即问已启动：http://${process.env.HOST||'127.0.0.1'}:${port} · 转写${asrKey?'已配置':'未配置'} · 问答${answerRouter.ready?'已配置':'未配置'}`));

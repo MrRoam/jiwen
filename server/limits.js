@@ -25,7 +25,10 @@ export function requestBudget(db,{perUser=5,daily=40,perMinute=10,unlimited=fals
   try{
    while(true){
     signal?.throwIfAborted();const error=reserve(userId);
-    if(!error){const requestId=reserve.lastId;return {release,onUsage:usage=>{
+    if(!error){const requestId=reserve.lastId;return {release,
+      cancelBeforeDispatch(){
+        if(!released)db.prepare('DELETE FROM llm_requests WHERE id=? AND user_id=?').run(requestId,userId);
+      },onUsage:usage=>{
       const prompt=usage?.prompt_tokens,completion=usage?.completion_tokens;
       if(Number.isSafeInteger(prompt)&&prompt>=0&&Number.isSafeInteger(completion)&&completion>=0)db.prepare('UPDATE llm_requests SET prompt_tokens=?,completion_tokens=?,usage_received=1 WHERE id=?').run(prompt,completion,requestId);
     }};}

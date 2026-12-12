@@ -48,23 +48,68 @@ export function createStorageBudget(db,{dataDir,accountBytes=500*MiB,globalBytes
     }
     return users;
   }
-  function scan(){
+  // 只有本进程写入的分段是不可变文件。转换产物、数据库与磁盘余量每次实查。
+  const directories=new Map();
+  function diskFree(){
+    const disk=statfs(dataDir),free=Number(disk.bavail)*Number(disk.bsize);
+    if(!Number.isFinite(free)||free<0)throw new Error('无法读取磁盘可用空间。');
+    return free;
+  }
+  function recordingBytes(id,folder,fast){
+    const stamp=statSync(folder,{bigint:true}).mtimeNs;
+    const previous=directories.get(id);
+    if(fast&&previous&&stamp===previous.stamp&&Date.now()<previous.until){
+      let bytes=previous.chunks;
+      for(const name of previous.files)bytes+=statSync(path.join(folder,name)).size;
+      return bytes;
+    }
+    const files=[];
+    let chunks=0,other=0;
+    for(const item of readdirSync(folder,{withFileTypes:true})){
+      if(!item.isFile())return treeBytes(folder);
+      const size=statSync(path.join(folder,item.name)).size;
+      if(/^\d+\.chunk$/.test(item.name))chunks+=size;
+      else{files.push(item.name);other+=size;}
+    }
+    directories.set(id,{stamp,chunks,files,until:Date.now()+60000});
+    return chunks+other;
+  }
+  function scan(fast=false){
+    if(!fast)directories.clear();
     const owners=new Map(db.prepare('SELECT recordings.id,lessons.user_id FROM recordings JOIN lessons ON lessons.id=recordings.lesson_id').all().map(row=>[row.id,row.user_id]));
     const users=new Map(),recordings=new Map();let total=0;
     for(const entry of readdirSync(dataDir,{withFileTypes:true})){
       if(entry.isSymbolicLink())continue;
       const file=path.join(dataDir,entry.name);let bytes;
-      try{bytes=entry.isDirectory()?treeBytes(file):statSync(file).size;}catch(error){if(error.code==='ENOENT')continue;throw error;}
+      try{
+        bytes=!entry.isDirectory()?statSync(file).size:owners.has(entry.name)?recordingBytes(entry.name,file,fast):treeBytes(file);
+      }catch(error){
+        if(error.code!=='ENOENT')throw error;
+        directories.delete(entry.name);
+        if(!entry.isDirectory())continue;
+        try{bytes=treeBytes(file);}catch(e){if(e.code==='ENOENT')continue;throw e;}
+      }
       total+=bytes;
       if(entry.isDirectory()&&owners.has(entry.name)){
         recordings.set(entry.name,bytes);const userId=owners.get(entry.name);users.set(userId,(users.get(userId)||0)+bytes);
       }
     }
-    const disk=statfs(dataDir),free=Number(disk.bavail)*Number(disk.bsize);
-    if(!Number.isFinite(free)||free<0)throw new Error('无法读取磁盘可用空间。');
+    const free=diskFree();
     const text=logicalBytes(),audio=new Map(users);
     for(const [userId,bytes] of text)users.set(userId,(users.get(userId)||0)+bytes);
     return {total,users,recordings,free,text,audio};
+  }
+  function streamingState(userId,bytes,recordingId){
+    if(accountBytes===null&&globalBytes===null){
+      // 暂按全部预留未消费计算，空间紧张时用实测占用复核。
+      const recordings=new Map(),free=diskFree();
+      if(recordingId)recordings.set(recordingId,recordingBytes(recordingId,path.join(dataDir,recordingId),true));
+      const state={free,recordings};
+      if(free-minFreeBytes-reserved(state,undefined,recordingId)>bytes*2+overhead)return state;
+      return scan();
+    }
+    const state=scan(true);
+    return available(state,userId,recordingId)<=bytes*2+overhead?scan():state;
   }
   function reserved(state,userId,exclude){
     let bytes=0;for(const [rid,permit] of reservations){if(rid===exclude||(userId!==undefined&&permit.userId!==userId))continue;bytes+=Math.max(0,permit.target-(state.recordings.get(rid)||0));}
@@ -117,7 +162,7 @@ export function createStorageBudget(db,{dataDir,accountBytes=500*MiB,globalBytes
     }else{
       if(permit.userId!==userId)throw new StorageLimitError('录音归属不匹配。');
       if(permit.sourceLimit!==undefined&&raw+bytes>permit.sourceLimit)throw new StorageLimitError('本次录音预留已用完，已有分段和待上传内容已保留，请停止录音并释放空间。');
-      const state=scan(),current=state.recordings.get(recordingId)||0;
+      const state=streamingState(userId,bytes,recordingId),current=state.recordings.get(recordingId)||0;
       // 已开始录音消费自身预留；新的任务只能使用预留之外的空间。
       if(current+bytes>permit.target||bytes>available(state,userId,recordingId))throw new StorageLimitError('录音保存空间不足，待上传内容已保留。');
     }
@@ -125,7 +170,7 @@ export function createStorageBudget(db,{dataDir,accountBytes=500*MiB,globalBytes
   }
   function preflightText(userId,bytes){
     if(!Number.isSafeInteger(bytes)||bytes<0)throw new Error('文本预留字节数无效。');
-    const state=scan();
+    const state=streamingState(userId,bytes);
     if((accountBytes!==null&&bytes>accountBytes-(state.users.get(userId)||0)-reserved(state,userId))||(globalBytes!==null&&bytes*2>globalBytes-state.total-reserved(state))||bytes*2>state.free-minFreeBytes-reserved(state))throw new StorageLimitError('保存空间不足，请先导出或删除旧课堂。');
     return {bytes};
   }
@@ -145,6 +190,14 @@ export function createStorageBudget(db,{dataDir,accountBytes=500*MiB,globalBytes
     return {reservedBytes:Math.max(0,target-current)};
   }
   function usage(userId){const state=scan(),usedBytes=state.users.get(userId)||0,reservedBytes=reserved(state,userId);return {usedBytes,audioBytes:state.audio.get(userId)||0,textBytes:state.text.get(userId)||0,limitBytes:accountBytes,reservedBytes,remainingBytes:accountBytes===null?null:Math.max(0,accountBytes-usedBytes-reservedBytes),globalUsedBytes:state.total,globalLimitBytes:globalBytes,globalReservedBytes:reserved(state),diskFreeBytes:state.free,minFreeBytes,maxRecordingSeconds};}
-  function release(recordingId){reservations.delete(recordingId);}
-  return {begin,onChunk,preflight,preflightText,reserveText,interrupt,finish:release,release,usage};
+  function release(recordingId){reservations.delete(recordingId);directories.delete(recordingId);}
+  function committedChunk(recordingId,bytes){
+    const entry=directories.get(recordingId);
+    if(!entry)return;
+    try{
+      entry.stamp=statSync(path.join(dataDir,recordingId),{bigint:true}).mtimeNs;
+      entry.chunks+=bytes;
+    }catch{directories.delete(recordingId);}
+  }
+  return {begin,onChunk,committedChunk,preflight,preflightText,reserveText,interrupt,finish:release,release,usage};
 }

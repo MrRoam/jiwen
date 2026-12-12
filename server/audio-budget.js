@@ -16,7 +16,7 @@ function dayWindow(timestamp){
 }
 
 // 使用独立用量表，删除课堂和重启都不能返还已发送的音频。
-export function audioBudget(db,{perUser=36000,globalDaily=360000,mode='monthly',unlimited=false}={}){
+export function audioBudget(db,{perUser=36000,globalDaily=360000,mode='monthly',costBudget=null,unlimited=false}={}){
   audioQuotaMode(mode);
   if(mode==='trial')initAudioAllowance(db,mode);
   if(mode==='monthly'&&(!Number.isSafeInteger(perUser)||perUser<=0))throw new Error('转写额度必须是正整数。');
@@ -49,7 +49,7 @@ export function audioBudget(db,{perUser=36000,globalDaily=360000,mode='monthly',
     const usedSeconds=allowance?allowance.used_seconds:sum.get(userId,start,end).seconds,limitSeconds=allowance?allowance.limit_seconds:perUser;
     return {unlimited,period:unlimited?null:mode==='trial'?'lifetime':'monthly',usedSeconds,limitSeconds:unlimited?null:limitSeconds,remainingSeconds:unlimited?null:Math.max(0,limitSeconds-usedSeconds),resetsAt:unlimited||mode==='trial'?null:end,...globalUsage(timestamp)};
   }
-  function open(userId,sessionId=randomUUID(),onCharged=()=>{}){
+  function open(userId,sessionId=randomUUID(),onCharged=()=>{},pricing={}){
     let charged=0;
     const rows=new Map();
     function state(timestamp){
@@ -62,7 +62,7 @@ export function audioBudget(db,{perUser=36000,globalDaily=360000,mode='monthly',
       if(!rows.has(start))insert.run(row.id,userId,row.createdAt);
       if(seconds>0){add.run(seconds,row.id);addGlobal.run(seconds,day.key);if(mode==='trial'){
         if(db.prepare('UPDATE account_audio_allowance SET used_seconds=used_seconds+? WHERE user_id=?').run(seconds,userId).changes!==1)throw new Error('暂时无法读取转写体验额度，请联系维护者。');
-      }onCharged(seconds,{day:day.key});}
+      }costBudget?.charge(seconds,pricing);onCharged(seconds,{day:day.key});}
     }
     return {
       send(data,forward,timestamp=Date.now()){
@@ -70,6 +70,8 @@ export function audioBudget(db,{perUser=36000,globalDaily=360000,mode='monthly',
         const {start,row}=state(timestamp),nextBytes=row.bytes+data.length,delta=Math.max(0,Math.ceil(nextBytes/bytesPerSecond)-row.charged);
         db.exec('BEGIN IMMEDIATE');
         try{
+          const costError=costBudget?.check(delta,pricing);
+          if(costError){db.exec('ROLLBACK');return {accepted:false,...costError};}
           const current=usage(userId,timestamp);
           if(!unlimited&&delta>current.remainingSeconds){db.exec('ROLLBACK');return {accepted:false,code:mode==='trial'?'trial_exhausted':'quota_exhausted',error:mode==='trial'?trialExhausted:exhausted};}
           if(!unlimited&&delta>current.globalRemainingSeconds){db.exec('ROLLBACK');return {accepted:false,code:'global_quota_exhausted',error:globallyExhausted};}
